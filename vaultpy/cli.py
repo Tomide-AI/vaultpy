@@ -2,7 +2,9 @@
 
 Usage:
     python -m vaultpy.cli init
-    python -m vaultpy.cli add <site>
+    python -m vaultpy.cli add <site> [--generate]
+    python -m vaultpy.cli generate [--length N] [--no-symbols]
+    python -m vaultpy.cli check
     python -m vaultpy.cli get <site>
     python -m vaultpy.cli list
     python -m vaultpy.cli delete <site>
@@ -12,7 +14,9 @@ import getpass
 import sys
 from pathlib import Path
 
+from .breach import BreachCheckError, check_pwned
 from .crypto import WrongPasswordOrCorrupted
+from .generator import check_strength, generate_password
 from .storage import (
     DEFAULT_PATH,
     VaultExistsError,
@@ -29,6 +33,19 @@ def _unlock(args):
     """Ask for the master password and return (password, decrypted data)."""
     master = getpass.getpass("Master password: ")
     return master, load_vault(master, args.vault)
+
+
+def _report_breach(password: str) -> None:
+    """Tell the user if the password appears in known breaches. Never blocks saving."""
+    try:
+        count = check_pwned(password)
+    except BreachCheckError:
+        print("Breach check skipped (could not reach the service).")
+        return
+    if count:
+        print(f"WARNING: this password appeared in {count:,} known data breaches. Choose another one.")
+    else:
+        print("Good news: not found in known data breaches.")
 
 
 def cmd_init(args) -> int:
@@ -54,10 +71,39 @@ def cmd_add(args) -> int:
             print("Cancelled.")
             return 1
     username = input("Username: ")
-    password = getpass.getpass(f"Password for {site}: ")
+    if args.generate:
+        password = generate_password()
+        print(f"Generated password: {password}")
+    else:
+        password = getpass.getpass(f"Password for {site}: ")
+        label, tips = check_strength(password)
+        print(f"Password strength: {label}")
+        if label == "Weak":
+            for tip in tips:
+                print(f"  Tip: {tip}")
+        _report_breach(password)
     data["entries"][site] = {"username": username, "password": password}
     save_vault(data, master, args.vault)
     print(f"Saved '{site}'.")
+    return 0
+
+
+def cmd_generate(args) -> int:
+    try:
+        print(generate_password(args.length, use_symbols=not args.no_symbols))
+    except ValueError as e:
+        print(e)
+        return 1
+    return 0
+
+
+def cmd_check(args) -> int:
+    password = getpass.getpass("Password to check: ")
+    label, tips = check_strength(password)
+    print(f"Password strength: {label}")
+    for tip in tips:
+        print(f"  Tip: {tip}")
+    _report_breach(password)
     return 0
 
 
@@ -107,7 +153,14 @@ def build_parser() -> argparse.ArgumentParser:
     ]:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("site")
+        if name == "add":
+            p.add_argument("--generate", action="store_true", help="create a strong password for me")
         p.set_defaults(func=func)
+    sub.add_parser("check", help="check a password's strength and breach status").set_defaults(func=cmd_check)
+    gen = sub.add_parser("generate", help="print a random strong password")
+    gen.add_argument("--length", type=int, default=16)
+    gen.add_argument("--no-symbols", action="store_true")
+    gen.set_defaults(func=cmd_generate)
     sub.add_parser("list", help="list saved sites").set_defaults(func=cmd_list)
     return parser
 
